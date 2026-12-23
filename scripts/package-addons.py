@@ -15,6 +15,11 @@ import sys
 import zipfile
 from pathlib import Path
 
+# Консоль GitHub Actions на Windows по умолчанию cp1252: без этого
+# кириллица в print падает с UnicodeEncodeError.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist" / "addons"
 TARGET = ROOT / "target" / "release"

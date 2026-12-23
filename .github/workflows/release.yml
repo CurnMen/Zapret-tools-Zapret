@@ -26,6 +26,8 @@ jobs:
         run: cargo test --workspace --lib
 
       - name: Build and package
+        env:
+          PYTHONIOENCODING: utf-8
         run: python scripts/package-addons.py
 
       - name: Publish release
