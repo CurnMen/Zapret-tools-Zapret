@@ -1,0 +1,10 @@
+{
+  "id": "zapret",
+  "name": "Zapret",
+  "description": "Управление сборками Zapret: версии, списки доменов, служба, сеть, hosts, blockcheck и диагностика.",
+  "version": "1.0.0",
+  "icon": "icon.svg",
+  "ui": "ui/index.html",
+  "script": "ui/panel.js",
+  "backend": "backend/zapret-addon.exe"
+}
