@@ -377,6 +377,82 @@ fn firewall_rule_enabled(name: &str) -> Option<bool> {
     }
 }
 
+/// Имена активных VPN-адаптеров (TUNNEL/PPP и по ключевым словам),
+/// кроме WARP, Teredo, loopback.
+#[cfg(windows)]
+pub(crate) fn vpn_adapters_blocking() -> Vec<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const MAX_TRIES: usize = 3;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 16 * 1024;
+    let mut storage: Vec<u64> = Vec::new();
+    let mut code = ERROR_BUFFER_OVERFLOW;
+
+    for _ in 0..MAX_TRIES {
+        storage.clear();
+        storage.resize((size as usize).div_ceil(8), 0);
+        let head = storage.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+        code = unsafe { GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(head), &mut size) };
+        if code == 0 { break; }
+        if code != ERROR_BUFFER_OVERFLOW { return Vec::new(); }
+    }
+    if code != 0 { return Vec::new(); }
+
+    let head = storage.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+    let mut result = Vec::new();
+    let mut current = unsafe { head.as_ref() };
+    while let Some(adapter) = current {
+        let up = adapter.OperStatus == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        let loopback = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+        if up && !loopback {
+            let name = unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default();
+            let name = name.trim().to_string();
+            let desc = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+            let desc = desc.trim().to_string();
+            if !name.is_empty() && is_vpn_adapter(&name, &desc, adapter.IfType) && !result.contains(&name) {
+                result.push(name);
+            }
+        }
+        current = unsafe { adapter.Next.as_ref() };
+    }
+    result
+}
+
+#[cfg(windows)]
+fn is_vpn_adapter(name: &str, desc: &str, if_type: u32) -> bool {
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    let nl = name.to_lowercase();
+    let dl = desc.to_lowercase();
+    if nl.contains("warp") || dl.contains("warp") { return false; }
+    if nl.contains("teredo") || dl.contains("teredo") { return false; }
+    if nl.contains("isatap") || dl.contains("isatap") { return false; }
+    if nl.contains("6to4") || dl.contains("6to4") { return false; }
+    if if_type == IF_TYPE_PPP || if_type == IF_TYPE_TUNNEL { return true; }
+    let text = format!("{nl} {dl}");
+    for kw in ["vpn", "tap", "tun", "wireguard", "openvpn", "pptp", "l2tp", "ikev2", "anyconnect", "forticlient", "globalprotect", "tailscale", "zerotier"] {
+        if text.contains(kw) { return true; }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vpn_adapters_blocking() -> Vec<String> {
+    Vec::new()
+}
+
+pub(crate) async fn vpn_adapters() -> Vec<String> {
+    tokio::task::spawn_blocking(vpn_adapters_blocking).await.unwrap_or_default()
+}
+
 fn get_quic_block_state_blocking() -> bool {
     #[cfg(windows)]
     if let Some(enabled) = firewall_rule_enabled(QUIC_RULE_NAME) {

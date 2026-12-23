@@ -17,12 +17,28 @@ pub struct TrashItem {
     pub deleted_lines: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
     pub root_path: Option<String>,
     #[serde(default)]
     pub active_version: Option<String>,
+    #[serde(default = "default_pause_on_vpn")]
+    pub pause_on_vpn: bool,
+}
+
+fn default_pause_on_vpn() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            root_path: None,
+            active_version: None,
+            pause_on_vpn: true,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -306,7 +322,10 @@ fn build_manage_service_command(action: &str, bat_str: &str) -> Result<String, S
         "start" => "sc start zapret".to_string(),
         "stop" => "sc stop zapret".to_string(),
         "remove" => "sc stop zapret & sc delete zapret".to_string(),
-        "install" => format!("\"\"{}\"\" admin", bat_str),
+        "install" => format!(
+            "\"\"{}\"\" admin & sc sdset zapret \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRRC;;;WD)\"",
+            bat_str
+        ),
         _ => return Err("Неизвестное действие".into()),
     };
     Ok(format!(
@@ -1200,6 +1219,7 @@ try {
   $p = Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', ('"' + $autoBat + '" zt_autoinstall')) -WindowStyle Hidden -PassThru -Wait
   if ($null -eq $p) { throw 'Не удалось запустить установку службы zapret' }
   if ($p.ExitCode -ne 0) { throw ('service.bat завершился с кодом ' + $p.ExitCode) }
+  & sc.exe sdset zapret "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRRC;;;WD)" *> $null
 } finally {
   Remove-Item -LiteralPath $autoBat -Force -ErrorAction SilentlyContinue
 }
@@ -2034,8 +2054,73 @@ fn restart_tgws(version_path: String) -> Result<u32, String> {
 }
 
 /// Запускает сервер аддона: panic-hook и обработка запросов хаба.
+/// Останавливает службу `zapret` (сначала без UAC, затем через UAC).
+fn stop_zapret_service() {
+    let mut command = std::process::Command::new("sc");
+    crate::win_cmd::hide_console(&mut command);
+    let code = match command.args(["stop", "zapret"]).output() {
+        Ok(output) => output.status.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    if code == 0 || code == 1062 || code == 1060 { return; }
+    let ps_command = "Start-Process cmd -ArgumentList '/c sc stop zapret' -Verb RunAs";
+    let mut command = std::process::Command::new("powershell");
+    crate::win_cmd::hide_console(&mut command);
+    let _ = command.args(["-NoProfile", "-Command", ps_command]).spawn();
+}
+
+/// Запускает службу `zapret` (сначала без UAC, затем через UAC).
+fn start_zapret_service() {
+    let mut command = std::process::Command::new("sc");
+    crate::win_cmd::hide_console(&mut command);
+    let code = match command.args(["start", "zapret"]).output() {
+        Ok(output) => output.status.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    if code == 0 || code == 1056 || code == 1060 { return; }
+    let ps_command = "Start-Process cmd -ArgumentList '/c sc start zapret' -Verb RunAs";
+    let mut command = std::process::Command::new("powershell");
+    crate::win_cmd::hide_console(&mut command);
+    let _ = command.args(["-NoProfile", "-Command", ps_command]).spawn();
+}
+
+/// Фоновый монитор VPN-адаптеров: при появлении VPN ставит Zapret на паузу
+/// (если включён флаг `pause_on_vpn`), при исчезновении — возобновляет.
+async fn vpn_monitor(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    let mut was_vpn = false;
+    let mut paused_by_us = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let config = read_config(&app);
+        if !config.pause_on_vpn {
+            if paused_by_us {
+                start_zapret_service();
+                paused_by_us = false;
+                let _ = app.emit("vpn-resumed", serde_json::json!({}));
+            }
+            was_vpn = false;
+            continue;
+        }
+        let adapters = crate::network::vpn_adapters().await;
+        let vpn_now = !adapters.is_empty();
+        if vpn_now && !was_vpn {
+            stop_zapret_service();
+            paused_by_us = true;
+            let _ = app.emit("vpn-paused", serde_json::json!({ "adapters": adapters }));
+        } else if !vpn_now && was_vpn && paused_by_us {
+            start_zapret_service();
+            paused_by_us = false;
+            let _ = app.emit("vpn-resumed", serde_json::json!({}));
+        }
+        was_vpn = vpn_now;
+    }
+}
+
 pub async fn run_server(app: tauri::AppHandle) {
     install_panic_hook(&app);
+    let monitor_app = app.clone();
+    tokio::spawn(vpn_monitor(monitor_app));
     tauri::serve(app, dispatch::dispatch_boxed).await;
 }
 

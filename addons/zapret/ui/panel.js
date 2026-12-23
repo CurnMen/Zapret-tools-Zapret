@@ -41,12 +41,35 @@
 
   let state = { rootPath: null, activeVersion: null, versions: [], currentListFile: null, runningWinwsPath: null, trashFiles: [], hostsEntries: [], tools: [], toolProcesses: [] };
 
+  const vpnPauseToggle = $id('toggleVpnPause');
+  if (vpnPauseToggle) {
+    vpnPauseToggle.onchange = async () => {
+      await persistConfig();
+      showToast(vpnPauseToggle.checked ? 'Пауза Zapret при VPN включена.' : 'Пауза Zapret при VPN выключена.', 'info');
+    };
+  }
+
+  // События от бэкенда: пауза/возобновление Zapret из-за VPN.
+  try {
+    Hub.on('zapret', 'vpn-paused', () => {
+      const el = $id('runningStatus');
+      if (el) el.innerHTML = '<span class="status-dot"></span>ядро zapret на паузе (VPN)';
+      showToast('Zapret поставлен на паузу из-за VPN.', 'info');
+    });
+    Hub.on('zapret', 'vpn-resumed', () => {
+      const el = $id('runningStatus');
+      if (el) el.innerHTML = '<span class="status-dot on"></span>ядро zapret запущено';
+      showToast('Zapret возобновлён.', 'success');
+    });
+  } catch (e) {}
+
   // Zapret хранит в своём config.json только корень и активную версию.
   async function persistConfig() {
     try {
       await invoke('save_config', { config: {
         root_path: state.rootPath,
-        active_version: state.activeVersion ? state.activeVersion.name : null
+        active_version: state.activeVersion ? state.activeVersion.name : null,
+        pause_on_vpn: ($id('toggleVpnPause') ? $id('toggleVpnPause').checked : true)
       } });
     } catch (e) {
       showToast('Не удалось сохранить настройки: ' + e, 'error');
@@ -58,7 +81,8 @@
     const config = await invoke('get_config');
     if (!config.root_path) return;
 
-    state.rootPath = config.root_path;
+        state.rootPath = config.root_path;
+    if ($id('toggleVpnPause')) $id('toggleVpnPause').checked = config.pause_on_vpn !== false;
     $id('rootStatus').textContent = state.rootPath;
     $id('rootBar').classList.add('connected');
     $id('quickActions').style.display = 'flex';

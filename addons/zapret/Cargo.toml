@@ -1,6 +1,6 @@
 [package]
 name = "zapret-addon"
-version = "1.0.0"
+version = "1.0.1"
 description = "Аддон «Zapret» для Zapret Tools"
 edition = "2021"
 
